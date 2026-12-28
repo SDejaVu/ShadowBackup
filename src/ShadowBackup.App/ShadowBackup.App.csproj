@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>ShadowBackup.App</RootNamespace>
+    <AssemblyName>ShadowBackup</AssemblyName>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets\app.ico</ApplicationIcon>
+    <Version>1.0.4</Version>
+    <FileVersion>1.0.4.0</FileVersion>
+    <Product>ShadowBackup</Product>
+    <AssemblyTitle>ShadowBackup — резервное копирование Windows</AssemblyTitle>
+    <Description>Резервное копирование с теневым копированием VSS, расписанием и политикой хранения</Description>
+    <Company>ShadowBackup</Company>
+    <Copyright>2026</Copyright>
+    <NeutralLanguage>ru-RU</NeutralLanguage>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\ShadowBackup.Core\ShadowBackup.Core.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="Assets\app.ico" />
+  </ItemGroup>
+</Project>
