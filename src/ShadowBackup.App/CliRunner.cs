@@ -16,6 +16,10 @@ internal static class CliRunner
             {
                 return RemoveScheduledTasks(logger);
             }
+            if (command.StartsWith("--service-", StringComparison.OrdinalIgnoreCase))
+            {
+                return RunServiceCommand(command, logger);
+            }
             if (args.Length < 2 || !Guid.TryParse(args[1], out var jobId))
             {
                 logger.Error($"{command}: не указан корректный идентификатор задания.");
@@ -80,6 +84,46 @@ internal static class CliRunner
             logger.Error("Непредвиденная ошибка CLI: " + ex);
             return 1;
         }
+    }
+
+    /// <summary>Команды управления службой Windows для установщика, командной строки и настроек.</summary>
+    private static int RunServiceCommand(string command, FileLogger logger)
+    {
+        string? error;
+        bool ok;
+        switch (command)
+        {
+            case "--service-install":
+                ok = ServiceInstallHelper.Install(logger, out error);
+                break;
+            case "--service-uninstall":
+                // При деинсталляции задачи Планировщика не пересоздаются: их удаляет --uninstall-tasks.
+                ok = ServiceInstallHelper.Uninstall(logger, restoreTaskScheduler: false, out error);
+                break;
+            case "--service-start":
+                ok = ServiceInstallHelper.Start(logger, out error);
+                break;
+            case "--service-stop":
+                ok = ServiceInstallHelper.Stop(logger, out error);
+                break;
+            case "--service-status":
+            {
+                var status = WindowsServiceManager.GetStatus();
+                logger.Info($"Служба {WindowsServiceManager.ServiceName}: установлена={(status.Installed ? "да" : "нет")}, состояние={status.State}" +
+                            (string.IsNullOrEmpty(status.Error) ? "." : $", ошибка: {status.Error}"));
+                return status.Installed && status.State == WindowsServiceState.Running ? 0 : 1;
+            }
+            default:
+                logger.Error("Неизвестная команда службы: " + command);
+                return 1;
+        }
+
+        if (!ok)
+        {
+            if (!string.IsNullOrEmpty(error)) logger.Error(error);
+            return 1;
+        }
+        return 0;
     }
 
     /// <summary>Удаляет задачи Планировщика Windows всех заданий перед деинсталляцией (вызывается установщиком).</summary>

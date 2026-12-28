@@ -14,7 +14,8 @@ internal static class Program
             if (args.Length > 0)
             {
                 var command = args[0].ToLowerInvariant();
-                if (command is "--run-job" or "--cleanup-job" or "--uninstall-tasks")
+                if (command is "--run-job" or "--cleanup-job" or "--uninstall-tasks"
+                    or "--service-install" or "--service-uninstall" or "--service-start" or "--service-stop" or "--service-status")
                 {
                     StartupDiagnostics.Write("Режим CLI: " + command);
                     return CliRunner.RunAsync(args).GetAwaiter().GetResult();
@@ -22,6 +23,10 @@ internal static class Program
                 if (command == "--diagnose")
                 {
                     return DiagnosticsRunner.Run(args);
+                }
+                if (command == "--service")
+                {
+                    return ServiceHost.Run();
                 }
             }
 

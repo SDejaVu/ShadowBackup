@@ -1050,7 +1050,7 @@ internal sealed class MainForm : Form
         _modalOpen = true;
         try
         {
-            using var dialog = new SettingsForm(_config.Settings ?? new AppSettings());
+            using var dialog = new SettingsForm(_config.Settings ?? new AppSettings(), _isAdmin, _logger);
             if (dialog.ShowDialog(this) != DialogResult.OK || dialog.ResultSettings == null) return;
             var newConfig = CloneConfig(_config);
             newConfig.Settings = dialog.ResultSettings;
@@ -1070,6 +1070,8 @@ internal sealed class MainForm : Form
         finally
         {
             _modalOpen = false;
+            // В диалоге настроек можно установить/запустить/остановить/удалить службу — обновляем список заданий.
+            RefreshJobs(preserveSelection: true, silent: true);
         }
     }
 
@@ -1274,6 +1276,9 @@ internal sealed class MainForm : Form
     {
         var previousId = preserveSelection ? _selectedJobId : null;
         var entries = new List<JobListEntry>();
+        var serviceStatus = WindowsServiceManager.GetStatus();
+        var serviceInstalled = serviceStatus.Installed;
+        var serviceRunning = serviceInstalled && serviceStatus.State == WindowsServiceState.Running;
 
         foreach (var job in _config.Jobs)
         {
@@ -1300,8 +1305,8 @@ internal sealed class MainForm : Form
                 count = ordered.Count;
             }
 
-            var backupReg = job.Enabled && job.Schedule.Enabled && _tasks.IsRegistered(TaskSchedulerService.BackupTaskName(job.Id));
-            var cleanupReg = job.Enabled && job.CleanupSchedule.Enabled && _tasks.IsRegistered(TaskSchedulerService.CleanupTaskName(job.Id));
+            var backupReg = !serviceInstalled && job.Enabled && job.Schedule.Enabled && _tasks.IsRegistered(TaskSchedulerService.BackupTaskName(job.Id));
+            var cleanupReg = !serviceInstalled && job.Enabled && job.CleanupSchedule.Enabled && _tasks.IsRegistered(TaskSchedulerService.CleanupTaskName(job.Id));
             var nextBackup = job.Enabled && job.Schedule.Enabled ? ScheduleCalculator.GetNextOccurrence(job.Schedule, DateTime.Now) : null;
             var nextCleanup = job.Enabled && job.CleanupSchedule.Enabled ? ScheduleCalculator.GetNextOccurrence(job.CleanupSchedule, DateTime.Now) : null;
 
@@ -1312,6 +1317,8 @@ internal sealed class MainForm : Form
                 NextCleanup = nextCleanup,
                 BackupTaskRegistered = backupReg,
                 CleanupTaskRegistered = cleanupReg,
+                ServiceInstalled = serviceInstalled,
+                ServiceRunning = serviceRunning,
                 LastBackupUtc = last,
                 BackupCount = count,
                 CatalogError = catalogError
@@ -1422,10 +1429,20 @@ internal sealed class MainForm : Form
         catch (Exception ex) { _currentRoot = string.Empty; _currentCatalogError = ex.Message; }
         _valDestination.Text = string.IsNullOrEmpty(_currentRoot) ? "—" : _currentRoot;
 
+        string autostartTip;
         if (!job.Enabled)
         {
-            _valAutostart.Text = "Отключено — задачи расписания сняты";
+            _valAutostart.Text = "Отключено — автозапуск не выполняется";
             _valAutostart.ForeColor = UiTheme.TextMuted;
+            autostartTip = "Задание отключено: служба и Планировщик Windows его не запускают.";
+        }
+        else if (entry.ServiceInstalled)
+        {
+            _valAutostart.Text = entry.ServiceRunning
+                ? "Служба ShadowBackup работает — копирование и очистка по расписанию"
+                : "Служба ShadowBackup остановлена — автозапуск не работает";
+            _valAutostart.ForeColor = entry.ServiceRunning ? UiTheme.Success : UiTheme.Warning;
+            autostartTip = "Расписанием управляет служба Windows от имени системы. Установка, запуск, остановка и удаление службы — в разделе «Настройки».";
         }
         else
         {
@@ -1436,14 +1453,15 @@ internal sealed class MainForm : Form
             var needCleanup = job.CleanupSchedule.Enabled;
             var allOk = (!needBackup || entry.BackupTaskRegistered) && (!needCleanup || entry.CleanupTaskRegistered);
             _valAutostart.ForeColor = allOk ? UiTheme.Success : UiTheme.Warning;
+            autostartTip = _isAdmin
+                ? "Задачи создаются в Планировщике Windows и выполняются от имени системы. В разделе «Настройки» можно включить режим службы Windows."
+                : "Для регистрации автозапуска перезапустите программу от имени администратора.";
         }
 
         SetTip(_valSchedule, _valSchedule.Text);
         SetTip(_valRetention, _valRetention.Text + ". " + UiText.RetentionSentences(job.Retention));
         SetTip(_valDestination, _currentRoot);
-        SetTip(_valAutostart, _isAdmin
-            ? "Задачи создаются в Планировщике Windows и выполняются от имени системы."
-            : "Для регистрации автозапуска перезапустите программу от имени администратора.");
+        SetTip(_valAutostart, autostartTip);
 
         // Каталог копий
         _currentCatalog = null;
@@ -1610,12 +1628,21 @@ internal sealed class MainForm : Form
         _logger.Info($"{(isNew ? "Создано" : "Изменено")} задание «{updated.Name}» ({UiText.TypeName(updated.Type)}).");
 
         var syncErrors = new List<string>();
+        var serviceStatus = WindowsServiceManager.GetStatus();
         if (_isAdmin)
         {
-            var sync = _tasks.Apply(updated);
-            syncErrors.AddRange(sync.Errors);
+            if (serviceStatus.Installed)
+            {
+                // Расписание ведёт служба (она перечитывает конфигурацию сама). Удаляем возможные старые задачи Планировщика.
+                syncErrors.AddRange(_tasks.RemoveAllTasks(updated.Id).Errors);
+            }
+            else
+            {
+                var sync = _tasks.Apply(updated);
+                syncErrors.AddRange(sync.Errors);
+            }
         }
-        else
+        else if (!serviceStatus.Installed)
         {
             var expected = (updated.Enabled && updated.Schedule.Enabled) || (updated.Enabled && updated.CleanupSchedule.Enabled);
             if (expected)

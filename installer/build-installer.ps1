@@ -1,6 +1,6 @@
 param(
     [string]$IsccPath = $env:ISCC,
-    [string]$Version = '1.0.5'
+    [string]$Version = '1.0.6'
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot

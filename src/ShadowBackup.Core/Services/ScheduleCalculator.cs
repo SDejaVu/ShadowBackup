@@ -61,6 +61,50 @@ public static class ScheduleCalculator
         }
     }
 
+    /// <summary>Последний запланированный запуск не позже nowLocal (для планировщика службы и догоняющего запуска).</summary>
+    public static DateTime? GetPreviousOccurrence(ScheduleConfig schedule, DateTime nowLocal)
+    {
+        if (schedule == null || !schedule.Enabled) return null;
+        if (!TryParseTime(schedule.Time, out var time)) return null;
+
+        switch (schedule.Frequency)
+        {
+            case ScheduleFrequency.Daily:
+            {
+                var candidate = nowLocal.Date + time;
+                if (candidate > nowLocal) candidate = candidate.AddDays(-1);
+                return candidate;
+            }
+            case ScheduleFrequency.Weekly:
+            {
+                if (schedule.DaysOfWeek == null || schedule.DaysOfWeek.Count == 0) return null;
+                var days = schedule.DaysOfWeek.Distinct().ToHashSet();
+                for (var offset = 0; offset <= 7; offset++)
+                {
+                    var date = nowLocal.Date.AddDays(-offset);
+                    if (!days.Contains(date.DayOfWeek)) continue;
+                    var candidate = date + time;
+                    if (candidate <= nowLocal) return candidate;
+                }
+                return null;
+            }
+            case ScheduleFrequency.Monthly:
+            {
+                if (schedule.DayOfMonth < 1 || schedule.DayOfMonth > 28) return null;
+                var monthStart = new DateTime(nowLocal.Year, nowLocal.Month, 1, 0, 0, 0, nowLocal.Kind);
+                for (var offset = 0; offset <= 24; offset++)
+                {
+                    var month = monthStart.AddMonths(-offset);
+                    var candidate = new DateTime(month.Year, month.Month, schedule.DayOfMonth, 0, 0, 0, nowLocal.Kind) + time;
+                    if (candidate <= nowLocal) return candidate;
+                }
+                return null;
+            }
+            default:
+                return null;
+        }
+    }
+
     public static List<DateTime> GetNextRuns(ScheduleConfig schedule, DateTime nowLocal, int count)
     {
         var result = new List<DateTime>();

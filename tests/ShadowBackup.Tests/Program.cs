@@ -44,6 +44,7 @@ internal static class Program
             ("Настройки программы и файл статуса выполнения", TestSettingsAndRunStatus),
             ("Многопоточное копирование и восстановление", TestParallelCopyAndRestore),
             ("Просмотр содержимого копии и выборочное восстановление", TestBrowseAndSelectiveRestore),
+            ("Планировщик службы Windows: расписание и догоняющий запуск", TestServiceScheduler),
             ("Защита от рекурсивного копирования на уровне движка", TestRuntimeOverlapGuard),
             ("VSS без прав администратора: ошибка и резервный режим", TestVssFallback),
             ("Маппинг путей теневой копии", TestVssPathMapping),
@@ -1125,6 +1126,94 @@ internal static class Program
             () => Task.Run(() => restoreEngine.GetContents(job, "no-such-set")),
             "Несуществующий набор");
         AssertTrue(missingSet.Message.Contains("не найдена", StringComparison.OrdinalIgnoreCase), "Понятное сообщение о ненайденном наборе");
+    }
+
+    private static async Task TestServiceScheduler()
+    {
+        // Предыдущие запуски для планировщика службы.
+        var daily = new ScheduleConfig { Enabled = true, Frequency = ScheduleFrequency.Daily, Time = "03:00" };
+        AssertEqual(new DateTime(2026, 1, 9, 3, 0, 0), ScheduleCalculator.GetPreviousOccurrence(daily, new DateTime(2026, 1, 10, 2, 59, 0)), "Ежедневно: вчерашний запуск до наступления времени");
+        AssertEqual(new DateTime(2026, 1, 10, 3, 0, 0), ScheduleCalculator.GetPreviousOccurrence(daily, new DateTime(2026, 1, 10, 3, 0, 0)), "Ежедневно: запуск ровно в момент расписания");
+        var weekly = new ScheduleConfig { Enabled = true, Frequency = ScheduleFrequency.Weekly, Time = "03:00", DaysOfWeek = new() { DayOfWeek.Monday, DayOfWeek.Wednesday } };
+        AssertEqual(new DateTime(2026, 1, 7, 3, 0, 0), ScheduleCalculator.GetPreviousOccurrence(weekly, new DateTime(2026, 1, 10, 12, 0, 0)), "Еженедельно: последняя среда");
+        var monthly = new ScheduleConfig { Enabled = true, Frequency = ScheduleFrequency.Monthly, Time = "04:15", DayOfMonth = 5 };
+        AssertEqual(new DateTime(2026, 1, 5, 4, 15, 0), ScheduleCalculator.GetPreviousOccurrence(monthly, new DateTime(2026, 1, 10, 12, 0, 0)), "Ежемесячно: 5 число");
+        AssertEqual(new DateTime(2025, 12, 5, 4, 15, 0), ScheduleCalculator.GetPreviousOccurrence(monthly, new DateTime(2026, 1, 3, 12, 0, 0)), "Ежемесячно: прошлый месяц");
+        AssertEqual<DateTime?>(null, ScheduleCalculator.GetPreviousOccurrence(new ScheduleConfig { Enabled = false, Frequency = ScheduleFrequency.Daily, Time = "03:00" }, new DateTime(2026, 1, 10, 12, 0, 0)), "Выключенное расписание");
+
+        using var td = new TestDir();
+        var src = td.P("src");
+        Write(Path.Combine(src, "a.txt"), "service-backup");
+        var job = NewJob(td, "Служба-тест", BackupType.Full, src);
+        job.Schedule = new ScheduleConfig { Enabled = true, Frequency = ScheduleFrequency.Daily, Time = "03:00" };
+        job.CleanupSchedule = new ScheduleConfig { Enabled = true, Frequency = ScheduleFrequency.Daily, Time = "04:00" };
+        job.Retention = new RetentionPolicy { LimitByAge = true, KeepDays = 30, LimitByCount = false, AlwaysKeepFull = true, KeepFullCount = 2 };
+        job.Enabled = true;
+        job.UseVss = false;
+
+        var store = new ConfigStore(td.P("data", "config.json"));
+        store.Save(new BackupConfig { Settings = new AppSettings(), Jobs = new() { job } });
+        var statePath = td.P("data", ServiceScheduler.StateFileName);
+        var scheduler = new ServiceScheduler(null, store, null, null, statePath);
+        var root = JobStorage.GetRoot(job);
+        int SetCount() => new CatalogStore().Load(root).Sets.Count;
+
+        DateTime Local(int day, int hour, int minute, int second = 0) => new(2026, 1, day, hour, minute, second, DateTimeKind.Local);
+
+        // Первый проход: задание ставится на учёт, прошлые запуски не выполняются.
+        var r0 = scheduler.Tick(Local(10, 2, 59));
+        AssertEqual(0, r0.BackupsStarted + r0.CleanupsStarted, "Первый проход только запоминает расписание");
+        AssertEqual(0, SetCount(), "При первом обнаружении задания бэкап не создаётся");
+        AssertTrue(File.Exists(PathUtil.Ext(statePath)), "Файл состояния службы должен быть создан");
+
+        // Наступает 03:00 — плановый бэкап; повторный проход в тот же момент не дублирует запуск.
+        var r1 = scheduler.Tick(Local(10, 3, 0, 30));
+        AssertEqual(1, r1.BackupsStarted, "Плановый бэкап в 03:00");
+        AssertEqual(0, r1.CleanupsStarted, "Очистка ещё не наступила");
+        AssertEqual(1, SetCount(), "Создан один набор");
+        var r1Repeat = scheduler.Tick(Local(10, 3, 5));
+        AssertEqual(0, r1Repeat.BackupsStarted, "Повторный проход не запускает бэкап второй раз");
+        AssertEqual(1, SetCount(), "Количество наборов не изменилось");
+
+        // 04:00 — плановая очистка, без повторного бэкапа.
+        var r2 = scheduler.Tick(Local(10, 4, 0, 10));
+        AssertEqual(0, r2.BackupsStarted, "В 04:00 бэкап не запускается повторно");
+        AssertEqual(1, r2.CleanupsStarted, "Плановая очистка в 04:00");
+        var r2Repeat = scheduler.Tick(Local(10, 4, 5));
+        AssertEqual(0, r2Repeat.CleanupsStarted, "Повторная очистка не запускается");
+
+        // Служба была остановлена несколько дней: при следующем проходе выполняется один догоняющий запуск.
+        var r3 = scheduler.Tick(Local(13, 5, 0));
+        AssertEqual(1, r3.BackupsStarted, "Пропущенный плановый бэкап выполняется один раз");
+        AssertEqual(1, r3.CleanupsStarted, "Пропущенная очистка выполняется один раз");
+        AssertEqual(2, SetCount(), "После догоняющего запуска два набора");
+        var r3Repeat = scheduler.Tick(Local(13, 5, 1));
+        AssertEqual(0, r3Repeat.BackupsStarted + r3Repeat.CleanupsStarted, "После догоняющего запуска повторов нет");
+        AssertEqual(2, SetCount(), "Количество наборов — два");
+
+        // Состояние сохраняется в service-state.json.
+        var stateJson = File.ReadAllText(PathUtil.Ext(statePath));
+        var state = System.Text.Json.JsonSerializer.Deserialize<ServiceState>(stateJson, JsonDefaults.Config);
+        AssertTrue(state != null && state.Jobs.ContainsKey(job.Id.ToString("D")), "Состояние задания сохранено в файле службы");
+        AssertTrue(state!.Jobs[job.Id.ToString("D")].LastBackupOccurrenceUtc.HasValue, "Запомнен момент последнего планового бэкапа");
+        AssertTrue(state.Jobs[job.Id.ToString("D")].LastCleanupOccurrenceUtc.HasValue, "Запомнен момент последней плановой очистки");
+
+        // Следующий день: снова плановый бэкап.
+        var r4 = scheduler.Tick(Local(14, 3, 1));
+        AssertEqual(1, r4.BackupsStarted, "На следующий день бэкап снова выполняется");
+        AssertEqual(3, SetCount(), "Создан третий набор");
+
+        // Отключённое задание не выполняется.
+        job.Enabled = false;
+        store.Save(new BackupConfig { Settings = new AppSettings(), Jobs = new() { job } });
+        var r5 = scheduler.Tick(Local(15, 3, 1));
+        AssertEqual(0, r5.BackupsStarted + r5.CleanupsStarted, "Отключённое задание не запускается службой");
+        AssertEqual(3, SetCount(), "Новых наборов нет");
+
+        // Пустой список заданий и отсутствие состояния не приводят к ошибкам.
+        store.Save(new BackupConfig { Settings = new AppSettings(), Jobs = new() });
+        var r6 = scheduler.Tick(Local(16, 12, 0));
+        AssertEqual(0, r6.BackupsStarted + r6.CleanupsStarted, "Без заданий служба ничего не делает");
     }
 
     private static async Task TestRuntimeOverlapGuard()

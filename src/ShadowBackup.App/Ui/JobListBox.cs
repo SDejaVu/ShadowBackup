@@ -10,6 +10,8 @@ internal sealed class JobListEntry
     public DateTime? NextCleanup { get; init; }
     public bool BackupTaskRegistered { get; init; }
     public bool CleanupTaskRegistered { get; init; }
+    public bool ServiceInstalled { get; init; }
+    public bool ServiceRunning { get; init; }
     public DateTime? LastBackupUtc { get; init; }
     public int BackupCount { get; init; }
     public string? CatalogError { get; init; }
@@ -123,6 +125,18 @@ internal sealed class JobListBox : ListBox
         {
             statusText = entry.LastBackupUtc.HasValue ? $"Только ручной запуск · последний: {UiText.FormatDateTime(entry.LastBackupUtc.Value)}" : "Только ручной запуск";
             statusColor = UiTheme.TextMuted;
+        }
+        else if (entry.ServiceInstalled && entry.ServiceRunning)
+        {
+            statusText = entry.NextBackup.HasValue
+                ? $"Служба: следующий запуск {UiText.FormatRunRelative(entry.NextBackup.Value)}"
+                : "Служба Windows работает";
+            statusColor = UiTheme.Success;
+        }
+        else if (entry.ServiceInstalled)
+        {
+            statusText = "Служба остановлена — автозапуск не работает";
+            statusColor = UiTheme.Warning;
         }
         else if (entry.BackupTaskRegistered && entry.NextBackup.HasValue)
         {

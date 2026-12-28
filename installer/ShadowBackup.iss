@@ -2,7 +2,7 @@
 ; Сборка: installer\build-installer.ps1 (или ISCC.exe после публикации dist\ShadowBackup-folder)
 
 #define MyAppName "ShadowBackup"
-#define MyAppVersion "1.0.5"
+#define MyAppVersion "1.0.6"
 #define MyAppPublisher "ShadowBackup"
 #define MyAppExeName "ShadowBackup.exe"
 #define MyAppId "{{D68CD4C3-4718-433B-B75C-C41E5F1773FA}"
@@ -59,6 +59,7 @@ Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "Создать ярлык на рабочем столе"; GroupDescription: "Дополнительные ярлыки:"
+Name: "installservice"; Description: "Установить как службу Windows (автозапуск, резервное копирование без входа пользователя)"; GroupDescription: "Служба Windows:"; Flags: unchecked; Check: IsAdminInstallMode
 
 [Files]
 Source: "..\dist\ShadowBackup-folder\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -82,6 +83,54 @@ Type: filesandordirs; Name: "{app}\temp"
 Type: filesandordirs; Name: "{app}\.dotnet-cache"
 
 [Code]
+function ServiceExistsInScm(): Boolean;
+var
+  ResultCode: Integer;
+begin
+  Exec(ExpandConstant('{cmd}'), '/c sc query ShadowBackupService >nul 2>&1', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Result := (ResultCode = 0);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ExePath: String;
+  ResultCode: Integer;
+begin
+  if CurStep = ssInstall then
+  begin
+    // При обновлении поверх работающей службы останавливаем её перед заменой файлов.
+    ExePath := ExpandConstant('{app}\ShadowBackup.exe');
+    if FileExists(ExePath) and ServiceExistsInScm() then
+    begin
+      Log('Остановка существующей службы ShadowBackup перед обновлением...');
+      Exec(ExePath, '--service-stop', ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      Log(Format('--service-stop завершился с кодом %d', [ResultCode]));
+    end;
+  end
+  else if CurStep = ssPostInstall then
+  begin
+    ExePath := ExpandConstant('{app}\ShadowBackup.exe');
+    if WizardIsTaskSelected('installservice') then
+    begin
+      Log('Установка службы ShadowBackup...');
+      if (not Exec(ExePath, '--service-install', ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode)) or (ResultCode <> 0) then
+      begin
+        Log(Format('Не удалось установить службу ShadowBackup, код %d', [ResultCode]));
+        MsgBox('Не удалось установить службу Windows ShadowBackup (код ' + IntToStr(ResultCode) + ').' + #13#10 + #13#10 +
+               'Программа установлена. Службу можно установить позже в разделе «Настройки» (нужны права администратора). Подробности — в журнале %ProgramData%\ShadowBackup\logs\shadowbackup.log.',
+               mbError, MB_OK);
+      end;
+    end
+    else if ServiceExistsInScm() then
+    begin
+      // Служба была установлена ранее (например, через настройки) — после обновления файлов запускаем её снова.
+      Log('Запуск ранее установленной службы ShadowBackup после обновления...');
+      Exec(ExePath, '--service-start', ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      Log(Format('--service-start завершился с кодом %d', [ResultCode]));
+    end;
+  end;
+end;
+
 function InitializeSetup(): Boolean;
 var
   InstallationType: String;
@@ -111,6 +160,15 @@ begin
     ExePath := ExpandConstant('{app}\ShadowBackup.exe');
     if FileExists(ExePath) then
     begin
+      if ServiceExistsInScm() then
+      begin
+        Log('Остановка и удаление службы ShadowBackup...');
+        if not Exec(ExePath, '--service-uninstall', ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+          Log('Не удалось запустить ShadowBackup.exe --service-uninstall: ' + SysErrorMessage(ResultCode))
+        else
+          Log(Format('ShadowBackup.exe --service-uninstall завершился с кодом %d', [ResultCode]));
+      end;
+
       Log('Удаление задач Планировщика Windows...');
       if not Exec(ExePath, '--uninstall-tasks', ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode) then
         Log('Не удалось запустить ShadowBackup.exe --uninstall-tasks: ' + SysErrorMessage(ResultCode))
