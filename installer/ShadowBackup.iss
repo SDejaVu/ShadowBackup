@@ -2,7 +2,7 @@
 ; Сборка: installer\build-installer.ps1 (или ISCC.exe после публикации dist\ShadowBackup-folder)
 
 #define MyAppName "ShadowBackup"
-#define MyAppVersion "1.0.4"
+#define MyAppVersion "1.0.5"
 #define MyAppPublisher "ShadowBackup"
 #define MyAppExeName "ShadowBackup.exe"
 #define MyAppId "{{D68CD4C3-4718-433B-B75C-C41E5F1773FA}"

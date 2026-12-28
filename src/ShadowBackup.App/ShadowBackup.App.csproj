@@ -10,8 +10,8 @@
     <AssemblyName>ShadowBackup</AssemblyName>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
-    <Version>1.0.4</Version>
-    <FileVersion>1.0.4.0</FileVersion>
+    <Version>1.0.5</Version>
+    <FileVersion>1.0.5.0</FileVersion>
     <Product>ShadowBackup</Product>
     <AssemblyTitle>ShadowBackup — резервное копирование Windows</AssemblyTitle>
     <Description>Резервное копирование с теневым копированием VSS, расписанием и политикой хранения</Description>

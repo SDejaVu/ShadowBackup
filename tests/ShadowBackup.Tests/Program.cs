@@ -43,6 +43,7 @@ internal static class Program
             ("Блокировка задания от параллельного запуска", TestJobLock),
             ("Настройки программы и файл статуса выполнения", TestSettingsAndRunStatus),
             ("Многопоточное копирование и восстановление", TestParallelCopyAndRestore),
+            ("Просмотр содержимого копии и выборочное восстановление", TestBrowseAndSelectiveRestore),
             ("Защита от рекурсивного копирования на уровне движка", TestRuntimeOverlapGuard),
             ("VSS без прав администратора: ошибка и резервный режим", TestVssFallback),
             ("Маппинг путей теневой копии", TestVssPathMapping),
@@ -973,6 +974,157 @@ internal static class Program
         AssertEqual(310, restore3.FilesRestored, "Последовательное восстановление");
         foreach (var pair in expected.Take(25))
             AssertEqual(pair.Value, Read(Restored(td, target3, src, pair.Key)), "Содержимое при 1 потоке: " + pair.Key);
+    }
+
+    private static async Task TestBrowseAndSelectiveRestore()
+    {
+        using var td = new TestDir();
+        var src = td.P("src");
+        Write(Path.Combine(src, "a.txt"), "a0");
+        Write(Path.Combine(src, "sub", "b.txt"), "b0");
+        Write(Path.Combine(src, "sub", "c.txt"), "c0");
+        Write(Path.Combine(src, "other", "d.txt"), "d0");
+        Write(Path.Combine(src, "skip.tmp"), "temp");
+        Directory.CreateDirectory(PathUtil.Ext(Path.Combine(src, "empty")));
+
+        var job = NewJob(td, "Просмотр и выбор", BackupType.Incremental, src);
+        job.CopyThreads = 4;
+        job.ExcludePatterns.Add("*.tmp");
+        var full = await Engine.RunAsync(job);
+
+        await Task.Delay(30);
+        Write(Path.Combine(src, "a.txt"), "a1");
+        SetMtime(Path.Combine(src, "a.txt"), DateTime.UtcNow.AddMinutes(2));
+        File.Delete(PathUtil.Ext(Path.Combine(src, "sub", "c.txt")));
+        Write(Path.Combine(src, "sub", "e.txt"), "e0");
+        var inc = await Engine.RunAsync(job);
+        AssertEqual(BackupType.Incremental, inc.Set.Type, "Второй набор — инкрементальный");
+
+        var restoreEngine = new RestoreEngine();
+        var listing = restoreEngine.GetContents(job, inc.Set.Id);
+        AssertEqual(inc.Set.Id, listing.SetId, "Идентификатор набора в описании содержимого");
+        AssertEqual(BackupType.Incremental, listing.Type, "Тип набора");
+        AssertEqual(2, listing.ChainLength, "Длина цепочки");
+        AssertEqual(1, listing.Sources.Count, "Один источник");
+        AssertEqual(4, listing.TotalFiles, "Файлов в итоговом снимке (a, b, e, d)");
+        AssertEqual(3, listing.TotalDirectories, "Папок в итоговом снимке (sub, other, empty)");
+        AssertEqual((long)("a1".Length + "b0".Length + "e0".Length + "d0".Length), listing.TotalBytes, "Объём файлов в снимке");
+
+        var sourceId = job.Sources[0].Id;
+        string Key(string rel) => ChainHelper.MakeKey(sourceId, rel);
+        AssertTrue(listing.Items.Any(i => i.RelativePath == "a.txt" && !i.IsDirectory && i.Length == "a1".Length), "В содержимом есть актуальный a.txt");
+        AssertTrue(listing.Items.Any(i => i.RelativePath == @"sub\e.txt" && !i.IsDirectory), "В содержимом есть добавленный sub\\e.txt");
+        AssertTrue(listing.Items.Any(i => i.RelativePath == "empty" && i.IsDirectory), "В содержимом есть пустая папка empty");
+        AssertTrue(!listing.Items.Any(i => i.RelativePath == @"sub\c.txt"), "Удалённый sub\\c.txt не должен отображаться");
+        AssertTrue(!listing.Items.Any(i => i.RelativePath == "skip.tmp"), "Исключённый файл не должен отображаться");
+        AssertTrue(listing.Items.All(i => !string.IsNullOrEmpty(i.Key) && i.SourceRoot == src), "У элементов заполнены ключ и корень источника");
+
+        // 1. Выбор папки sub и отдельного файла other\d.txt.
+        var target1 = td.P("restore-selected");
+        var res1 = await restoreEngine.RestoreAsync(job, inc.Set.Id, new RestoreOptions
+        {
+            Mode = RestoreMode.AlternateFolder,
+            TargetFolder = target1,
+            SelectedKeys = new[] { Key("sub"), Key(@"other\d.txt") }
+        });
+        AssertEqual(4, res1.SelectedItems, "Выбор охватил 4 элемента снимка (папка sub, файлы sub\\b, sub\\e и other\\d)");
+        AssertEqual(3, res1.FilesRestored, "Восстановлено 3 файла (sub\\b, sub\\e, other\\d)");
+        AssertEqual(1, res1.DirectoriesRestored, "Явно восстановлена папка sub");
+        AssertEqual("b0", Read(Restored(td, target1, src, @"sub\b.txt")), "sub\\b.txt из полного набора");
+        AssertEqual("e0", Read(Restored(td, target1, src, @"sub\e.txt")), "sub\\e.txt из инкрементального набора");
+        AssertEqual("d0", Read(Restored(td, target1, src, @"other\d.txt")), "other\\d.txt выбран отдельно");
+        AssertTrue(!Exists(Restored(td, target1, src, "a.txt")), "Невыбранный a.txt не восстанавливается");
+        AssertTrue(!Exists(Restored(td, target1, src, @"sub\c.txt")), "Удалённый файл не восстанавливается");
+        AssertTrue(!DirExists(Restored(td, target1, src, "empty")), "Невыбранная пустая папка не создаётся");
+
+        // 2. Выбор только файла a.txt.
+        var target2 = td.P("restore-one-file");
+        var res2 = await restoreEngine.RestoreAsync(job, inc.Set.Id, new RestoreOptions
+        {
+            Mode = RestoreMode.AlternateFolder,
+            TargetFolder = target2,
+            SelectedKeys = new[] { Key("a.txt") }
+        });
+        AssertEqual(1, res2.FilesRestored, "Восстановлен один файл");
+        AssertEqual(0, res2.DirectoriesRestored, "Явных папок не выбрано");
+        AssertEqual("a1", Read(Restored(td, target2, src, "a.txt")), "a.txt актуальной версии");
+        AssertTrue(!Exists(Restored(td, target2, src, @"sub\b.txt")), "Остальные файлы не восстановлены");
+
+        // 3. Выбор только пустой папки.
+        var target3 = td.P("restore-empty-dir");
+        var res3 = await restoreEngine.RestoreAsync(job, inc.Set.Id, new RestoreOptions
+        {
+            Mode = RestoreMode.AlternateFolder,
+            TargetFolder = target3,
+            SelectedKeys = new[] { Key("empty") }
+        });
+        AssertEqual(0, res3.FilesRestored, "Файлов в пустой папке нет");
+        AssertEqual(1, res3.DirectoriesRestored, "Пустая папка восстановлена");
+        AssertTrue(DirExists(Restored(td, target3, src, "empty")), "Пустая папка существует на диске");
+
+        // 4. Выбор источника целиком (ключ с пустым относительным путём).
+        var target4 = td.P("restore-source-root");
+        var res4 = await restoreEngine.RestoreAsync(job, inc.Set.Id, new RestoreOptions
+        {
+            Mode = RestoreMode.AlternateFolder,
+            TargetFolder = target4,
+            SelectedKeys = new[] { ChainHelper.MakeKey(sourceId, string.Empty) }
+        });
+        AssertEqual(4, res4.FilesRestored, "Выбор источника целиком восстанавливает все 4 файла");
+        AssertEqual(3, res4.DirectoriesRestored, "И все 3 папки");
+        AssertEqual("a1", Read(Restored(td, target4, src, "a.txt")), "a.txt");
+        AssertEqual("e0", Read(Restored(td, target4, src, @"sub\e.txt")), "sub\\e.txt");
+        AssertTrue(DirExists(Restored(td, target4, src, "empty")), "empty");
+
+        // 5. Некорректные ключи и пустой выбор.
+        var badKey = await AssertThrowsAsync<BackupException>(
+            () => restoreEngine.RestoreAsync(job, inc.Set.Id, new RestoreOptions { Mode = RestoreMode.AlternateFolder, TargetFolder = td.P("restore-bad"), SelectedKeys = new[] { Key("no-such-file.txt") } }),
+            "Несуществующий выбранный элемент");
+        AssertTrue(badKey.Message.Contains("отсутствует", StringComparison.OrdinalIgnoreCase), "Понятное сообщение о несуществующем элементе: " + badKey.Message);
+
+        var emptySelection = await AssertThrowsAsync<BackupException>(
+            () => restoreEngine.RestoreAsync(job, inc.Set.Id, new RestoreOptions { Mode = RestoreMode.AlternateFolder, TargetFolder = td.P("restore-empty-sel"), SelectedKeys = Array.Empty<string>() }),
+            "Пустой выбор");
+        AssertTrue(emptySelection.Message.Contains("Не выбрано", StringComparison.OrdinalIgnoreCase), "Понятное сообщение о пустом выборе");
+
+        // 6. Выборочное восстановление в исходные папки: затрагиваются только выбранные элементы.
+        Write(Path.Combine(src, "a.txt"), "changed-after");
+        SetMtime(Path.Combine(src, "a.txt"), DateTime.UtcNow.AddMinutes(5));
+        Write(Path.Combine(src, "sub", "b.txt"), "changed-after");
+        SetMtime(Path.Combine(src, "sub", "b.txt"), DateTime.UtcNow.AddMinutes(5));
+        Write(Path.Combine(src, "other", "d.txt"), "changed-after");
+        SetMtime(Path.Combine(src, "other", "d.txt"), DateTime.UtcNow.AddMinutes(5));
+
+        var resOriginalFile = await restoreEngine.RestoreAsync(job, inc.Set.Id, new RestoreOptions
+        {
+            Mode = RestoreMode.OriginalLocations,
+            SelectedKeys = new[] { Key("a.txt") }
+        });
+        AssertEqual(1, resOriginalFile.FilesRestored, "В исходные папки восстановлен только выбранный файл");
+        AssertEqual("a1", Read(Path.Combine(src, "a.txt")), "a.txt восстановлен в исходную папку");
+        AssertEqual("changed-after", Read(Path.Combine(src, "sub", "b.txt")), "Невыбранный b.txt не изменён");
+        AssertEqual("changed-after", Read(Path.Combine(src, "other", "d.txt")), "Невыбранный d.txt не изменён");
+
+        var resOriginalDir = await restoreEngine.RestoreAsync(job, inc.Set.Id, new RestoreOptions
+        {
+            Mode = RestoreMode.OriginalLocations,
+            SelectedKeys = new[] { Key("sub") }
+        });
+        AssertEqual(2, resOriginalDir.FilesRestored, "Из папки sub восстановлены b.txt и e.txt");
+        AssertEqual("b0", Read(Path.Combine(src, "sub", "b.txt")), "sub\\b.txt восстановлен");
+        AssertEqual("e0", Read(Path.Combine(src, "sub", "e.txt")), "sub\\e.txt восстановлен");
+        AssertEqual("changed-after", Read(Path.Combine(src, "other", "d.txt")), "d.txt всё ещё не тронут");
+
+        // 7. Просмотр во время выполнения задания запрещён (защита от чтения удаляемых наборов).
+        var root = JobStorage.GetRoot(job);
+        using (var jobLock = JobLock.Acquire(root))
+        {
+            await AssertThrowsAsync<JobBusyException>(() => Task.Run(() => restoreEngine.GetContents(job, inc.Set.Id)), "Просмотр содержимого во время блокировки");
+        }
+        var missingSet = await AssertThrowsAsync<BackupException>(
+            () => Task.Run(() => restoreEngine.GetContents(job, "no-such-set")),
+            "Несуществующий набор");
+        AssertTrue(missingSet.Message.Contains("не найдена", StringComparison.OrdinalIgnoreCase), "Понятное сообщение о ненайденном наборе");
     }
 
     private static async Task TestRuntimeOverlapGuard()

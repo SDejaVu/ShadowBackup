@@ -111,6 +111,7 @@ internal sealed class MainForm : Form
     private Label _valDestination = null!;
     private Label _valAutostart = null!;
     private Label _lblBackupsInfo = null!;
+    private RoundedButton _btnBrowseBackup = null!;
     private ListView _backupsList = null!;
     private Label _lblEmptyBackups = null!;
     private CardPanel _backupsCard = null!;
@@ -707,11 +708,28 @@ internal sealed class MainForm : Form
         };
         _lblBackupsInfo = new Label
         {
-            AutoSize = true, Location = new Point(155, 15), Text = "", Font = UiTheme.Font(8.5f),
-            ForeColor = UiTheme.TextMuted, BackColor = UiTheme.Page
+            AutoSize = false, Location = new Point(155, 15), Size = new Size(300, 18), AutoEllipsis = true,
+            Text = "", Font = UiTheme.Font(8.5f), ForeColor = UiTheme.TextMuted, BackColor = UiTheme.Page,
+            TextAlign = ContentAlignment.MiddleLeft
+        };
+        _btnBrowseBackup = new RoundedButton(ButtonKind.Secondary, "Содержимое…", 138, 32)
+        {
+            Location = new Point(500, 5), Font = UiTheme.Font(9f, FontStyle.Bold)
+        };
+        _tip.SetToolTip(_btnBrowseBackup, "Открыть содержимое копии: просмотр папок и файлов, выборочное восстановление отмеченных элементов.");
+        _btnBrowseBackup.Click += async (_, _) =>
+        {
+            var selectedSetId = _backupsList.SelectedItems.Count > 0 && _backupsList.SelectedItems[0].Tag is BackupSetInfo s ? s.Id : null;
+            await OpenBackupBrowserAsync(selectedSetId);
+        };
+        panel.Resize += (_, _) =>
+        {
+            _btnBrowseBackup.Location = new Point(Math.Max(0, panel.Width - _btnBrowseBackup.Width), 5);
+            _lblBackupsInfo.Width = Math.Max(40, _btnBrowseBackup.Left - 8 - 155);
         };
         panel.Controls.Add(title);
         panel.Controls.Add(_lblBackupsInfo);
+        panel.Controls.Add(_btnBrowseBackup);
         return panel;
     }
 
@@ -735,7 +753,7 @@ internal sealed class MainForm : Form
         _backupsList.DoubleClick += async (_, _) =>
         {
             if (_backupsList.SelectedItems.Count > 0 && _backupsList.SelectedItems[0].Tag is BackupSetInfo set)
-                await OpenRestoreAsync(set.Id);
+                await OpenBackupBrowserAsync(set.Id);
         };
         _backupsCard.Controls.Add(_backupsList);
 
@@ -752,7 +770,7 @@ internal sealed class MainForm : Form
 
     private static Control BuildHint() => new Label
     {
-        Dock = DockStyle.Fill, Text = "Двойной щелчок по копии открывает восстановление. Инкрементальные и дифференциальные копии восстанавливаются вместе с базовой цепочкой.",
+        Dock = DockStyle.Fill, Text = "Двойной щелчок по копии — просмотр содержимого и выборочное восстановление. «Восстановить…» — вся копия целиком.",
         Font = UiTheme.Font(8.25f), ForeColor = UiTheme.TextMuted, BackColor = UiTheme.Page, AutoEllipsis = true,
         TextAlign = ContentAlignment.MiddleLeft, Margin = new Padding(2, 4, 0, 0)
     };
@@ -1505,6 +1523,7 @@ internal sealed class MainForm : Form
         _btnCleanup.Enabled = hasJob;
         var canRestore = hasJob && _currentCatalog != null && _currentCatalog.Sets.Count > 0 && _currentCatalogError == null;
         _btnRestore.Enabled = canRestore;
+        _btnBrowseBackup.Enabled = canRestore;
         _btnNew.Enabled = !_busy;
     }
 
@@ -1865,6 +1884,128 @@ internal sealed class MainForm : Form
                         ? "\n\nУже восстановленные файлы могли остаться в целевой папке."
                         : string.Empty),
                     "Ошибка восстановления", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+    }
+
+    private async Task OpenBackupBrowserAsync(string? preselectSetId)
+    {
+        if (_busy || _modalOpen) return;
+        var entry = SelectedEntry;
+        if (entry == null) return;
+        var job = entry.Job;
+        if (_currentCatalog == null || _currentCatalog.Sets.Count == 0 || _currentCatalogError != null)
+        {
+            MessageBox.Show(this, "У этого задания пока нет доступных резервных копий для просмотра.", "Содержимое копии", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        var setId = preselectSetId;
+        if (setId == null && _backupsList.SelectedItems.Count > 0 && _backupsList.SelectedItems[0].Tag is BackupSetInfo selectedSet)
+            setId = selectedSet.Id;
+        var setInfo = _currentCatalog.Sets.FirstOrDefault(s => string.Equals(s.Id, setId, StringComparison.OrdinalIgnoreCase))
+                      ?? _currentCatalog.Sets.OrderByDescending(s => s.CreatedUtc).First();
+
+        BackupContentListing listing;
+        try
+        {
+            Cursor = Cursors.WaitCursor;
+            SetStatus("Подготовка каталога копии…", $"Чтение содержимого набора от {UiText.FormatDateTime(setInfo.CreatedUtc)}…");
+            listing = await Task.Run(() => _restoreEngine.GetContents(job, setInfo.Id));
+        }
+        catch (JobBusyException)
+        {
+            SetStatus("Занято", "Задание уже выполняется.");
+            if (!_exitRequested)
+                MessageBox.Show(this, "Сейчас по заданию выполняется операция. Дождитесь её завершения и откройте содержимое копии снова.", "Содержимое копии", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+        catch (Exception ex)
+        {
+            SetStatus("Ошибка", ex.Message);
+            if (!_exitRequested)
+                MessageBox.Show(this, "Не удалось открыть содержимое резервной копии:\n\n" + ex.Message, "Содержимое копии", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return;
+        }
+        finally
+        {
+            Cursor = Cursors.Default;
+        }
+        if (_exitRequested) return;
+
+        SetStatus("Готово", $"Содержимое копии от {UiText.FormatDateTime(setInfo.CreatedUtc)} загружено: {listing.TotalFiles:N0} {UiText.FilesWord(listing.TotalFiles)}, {listing.TotalDirectories:N0} {UiText.Plural(listing.TotalDirectories, "папка", "папки", "папок")}.");
+
+        SelectiveRestoreRequest? request;
+        _modalOpen = true;
+        try
+        {
+            using var dialog = new BackupBrowserForm(job, listing);
+            if (dialog.ShowDialog(this) != DialogResult.OK) return;
+            request = dialog.ResultRequest;
+        }
+        finally
+        {
+            _modalOpen = false;
+        }
+        if (request == null) return;
+
+        var selectedSummary = $"{request.SelectedFiles} {UiText.FilesWord(request.SelectedFiles)}, {request.SelectedDirectories} {UiText.Plural(request.SelectedDirectories, "папка", "папки", "папок")}";
+        if (request.Options.Mode == RestoreMode.OriginalLocations)
+        {
+            var answer = MessageBox.Show(this,
+                $"Восстановить выбранные элементы ({selectedSummary}) в исходные папки?\n\n" +
+                "Существующие файлы с теми же именами будут перезаписаны. Остальные файлы и папки не затрагиваются. Это действие нельзя отменить.",
+                "Выборочное восстановление", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+            if (answer != DialogResult.Yes) return;
+        }
+
+        _logger.Info($"Задание «{job.Name}»: запущено выборочное восстановление набора {request.SetId} ({selectedSummary}, {FileSystemUtil.FormatBytes(request.SelectedBytes)}).");
+        var outcome = await RunBusyAsync("restore", job.Name, (ct, progress) =>
+        {
+            progress.Report(new BackupProgress { Phase = "Подготовка к восстановлению", Percent = null });
+            return _restoreEngine.RestoreAsync(job, request.SetId, request.Options, progress, ct);
+        });
+        if (_exitRequested) return;
+
+        if (outcome.Success && outcome.Result != null)
+        {
+            var r = outcome.Result;
+            var targetText = request.Options.Mode == RestoreMode.AlternateFolder ? r.TargetSummary : "исходные папки";
+            SetStatus("Готово", $"Выборочно восстановлено: файлов {r.FilesRestored:N0}, папок {r.DirectoriesRestored:N0}; цель: {UiText.ShortenPath(targetText, 80)}.");
+            if (!Visible || WindowState == FormWindowState.Minimized)
+            {
+                if (_config.Settings.NotifyOnCompletion)
+                    ShowBalloon("Выборочное восстановление завершено", $"Файлов: {r.FilesRestored:N0}, папок: {r.DirectoriesRestored:N0}.", ToolTipIcon.Info);
+            }
+            else
+            {
+                MessageBox.Show(this,
+                    $"Выборочное восстановление завершено.\n\n" +
+                    $"Отмечено при выборе: {selectedSummary}\n" +
+                    $"Восстановлено файлов: {r.FilesRestored:N0}\n" +
+                    $"Папок обработано: {r.DirectoriesRestored:N0}\n" +
+                    $"Объём: {FileSystemUtil.FormatBytes(r.BytesRestored)}\n" +
+                    $"Наборов в цепочке: {r.ChainLength}\n" +
+                    $"Куда: {targetText}\n\n" +
+                    "Остальные файлы и папки не затрагивались.",
+                    "Выборочное восстановление завершено", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+        }
+        else if (outcome.Error != null)
+        {
+            if (!Visible || WindowState == FormWindowState.Minimized)
+            {
+                if (_config.Settings.NotifyOnCompletion)
+                    ShowBalloon("Ошибка выборочного восстановления", $"Задание «{job.Name}»: {outcome.Error.Message}", ToolTipIcon.Error);
+            }
+            else
+            {
+                MessageBox.Show(this,
+                    "Выборочное восстановление не выполнено:\n\n" + outcome.Error.Message +
+                    (outcome.Error.Message.Contains("контрольная сумма", StringComparison.OrdinalIgnoreCase) || outcome.Error.Message.Contains("поврежд", StringComparison.OrdinalIgnoreCase)
+                        ? "\n\nУже восстановленные файлы могли остаться в целевой папке."
+                        : string.Empty),
+                    "Ошибка выборочного восстановления", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
     }

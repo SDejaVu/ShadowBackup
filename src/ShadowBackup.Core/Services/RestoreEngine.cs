@@ -16,6 +16,12 @@ public sealed class RestoreOptions
 {
     public RestoreMode Mode { get; init; } = RestoreMode.AlternateFolder;
     public string? TargetFolder { get; init; }
+
+    /// <summary>
+    /// Выбранные элементы для выборочного восстановления. Ключ — «sourceId|относительный путь»;
+    /// папка выбирает всё своё поддерево. null — восстановить всю копию целиком.
+    /// </summary>
+    public IReadOnlyCollection<string>? SelectedKeys { get; init; }
 }
 
 public sealed class RestoreResult
@@ -26,6 +32,9 @@ public sealed class RestoreResult
     public int ChainLength { get; init; }
     public string TargetSummary { get; init; } = string.Empty;
     public TimeSpan Duration { get; init; }
+
+    /// <summary>Количество элементов снимка (файлов и папок), охваченных выбором (0 — восстановлена вся копия).</summary>
+    public int SelectedItems { get; init; }
 }
 
 public sealed class RestoreEngine
@@ -49,6 +58,158 @@ public sealed class RestoreEngine
         ArgumentNullException.ThrowIfNull(job);
         ArgumentNullException.ThrowIfNull(options);
         return Task.Run(() => RestoreCore(job, setId, options, progress, cancellationToken), cancellationToken);
+    }
+
+    private sealed class SnapshotData
+    {
+        public List<BackupSetInfo> Chain { get; init; } = new();
+        public Dictionary<string, ManifestSource> Sources { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, (ManifestEntry Entry, string SetDir)> State { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+    }
+
+    private SnapshotData LoadSnapshot(string root, string setId)
+    {
+        var catalog = _catalog.Load(root);
+        if (!catalog.Sets.Any(s => string.Equals(s.Id, setId, StringComparison.OrdinalIgnoreCase)))
+            throw new BackupException("Выбранная резервная копия не найдена в каталоге задания.");
+
+        var data = new SnapshotData { Chain = ChainHelper.GetChain(catalog, root, setId) };
+        foreach (var set in data.Chain)
+        {
+            var manifest = _catalog.LoadManifest(root, set.Id);
+            var setDir = JobStorage.GetSetDir(root, set.Id);
+            foreach (var source in manifest.Sources)
+            {
+                if (!PathUtil.IsSafeId(source.Id) || string.IsNullOrWhiteSpace(source.Root))
+                    throw new BackupDataException($"Повреждено описание источников в наборе {set.Id}.");
+                data.Sources[source.Id] = source;
+            }
+
+            foreach (var entry in manifest.Entries)
+            {
+                if (!PathUtil.IsSafeId(entry.SourceId) || !PathUtil.IsSafeRelativePath(entry.RelativePath))
+                    throw new BackupDataException($"Повреждена запись манифеста набора {set.Id}: «{entry.SourceId}/{entry.RelativePath}».");
+                var key = ChainHelper.MakeKey(entry.SourceId, entry.RelativePath);
+                if (entry.Change == ManifestChange.Delete)
+                    data.State.Remove(key);
+                else
+                    data.State[key] = (entry, setDir);
+            }
+        }
+        return data;
+    }
+
+    /// <summary>
+    /// Возвращает итоговое содержимое готовой копии (после применения всей цепочки) для просмотра
+    /// и выбора отдельных файлов/папок. Не изменяет файлы на диске.
+    /// </summary>
+    public BackupContentListing GetContents(BackupJob job, string setId)
+    {
+        ArgumentNullException.ThrowIfNull(job);
+        var root = JobStorage.GetRoot(job);
+
+        JobLock jobLock;
+        try
+        {
+            jobLock = JobLock.Acquire(root);
+        }
+        catch (JobBusyException)
+        {
+            _logger?.Warn($"Задание «{job.Name}»: просмотр каталога копии отложен — задание уже выполняется.");
+            throw;
+        }
+
+        using var _ = jobLock;
+        try
+        {
+            var snapshot = LoadSnapshot(root, setId);
+            var items = new List<BackupContentItem>(snapshot.State.Count);
+            var files = 0;
+            var directories = 0;
+            long totalBytes = 0;
+
+            foreach (var (key, value) in snapshot.State)
+            {
+                var entry = value.Entry;
+                if (!snapshot.Sources.TryGetValue(entry.SourceId, out var source))
+                    throw new BackupDataException($"В цепочке отсутствует описание источника {entry.SourceId}, необходимого для просмотра копии.");
+
+                DateTime? modified = null;
+                if (entry.LastWriteUtcTicks > 0)
+                {
+                    try { modified = new DateTime(entry.LastWriteUtcTicks, DateTimeKind.Utc); }
+                    catch (ArgumentOutOfRangeException) { modified = null; }
+                }
+
+                var isDirectory = entry.Kind == ManifestEntryKind.Directory;
+                if (isDirectory) directories++;
+                else
+                {
+                    files++;
+                    totalBytes += Math.Max(0, entry.Length);
+                }
+
+                items.Add(new BackupContentItem
+                {
+                    Key = key,
+                    SourceId = entry.SourceId,
+                    SourceRoot = source.Root,
+                    RelativePath = entry.RelativePath,
+                    IsDirectory = isDirectory,
+                    Length = isDirectory ? 0 : Math.Max(0, entry.Length),
+                    LastWriteUtc = modified
+                });
+            }
+
+            items.Sort((a, b) =>
+            {
+                var c = StringComparer.OrdinalIgnoreCase.Compare(a.SourceRoot, b.SourceRoot);
+                if (c != 0) return c;
+                c = StringComparer.OrdinalIgnoreCase.Compare(a.SourceId, b.SourceId);
+                if (c != 0) return c;
+                return StringComparer.OrdinalIgnoreCase.Compare(a.RelativePath, b.RelativePath);
+            });
+
+            var setInfo = snapshot.Chain[^1];
+            var listing = new BackupContentListing
+            {
+                SetId = setInfo.Id,
+                Type = setInfo.Type,
+                CreatedUtc = setInfo.CreatedUtc,
+                CompletedUtc = setInfo.CompletedUtc,
+                ChainLength = snapshot.Chain.Count,
+                TotalFiles = files,
+                TotalDirectories = directories,
+                TotalBytes = totalBytes,
+                Sources = snapshot.Sources.Values
+                    .OrderBy(s => s.Root, StringComparer.OrdinalIgnoreCase)
+                    .ThenBy(s => s.Id, StringComparer.OrdinalIgnoreCase)
+                    .ToList(),
+                Items = items
+            };
+
+            _logger?.Info($"Задание «{job.Name}»: открыт каталог копии {setId}: файлов {files}, папок {directories}, объём {FileSystemUtil.FormatBytes(totalBytes)}.");
+            return listing;
+        }
+        catch (JobBusyException)
+        {
+            throw;
+        }
+        catch (BackupException ex)
+        {
+            _logger?.Error($"Задание «{job.Name}»: ошибка чтения каталога копии — {ex.Message}");
+            throw;
+        }
+        catch (ShadowBackupException ex)
+        {
+            _logger?.Error($"Задание «{job.Name}»: ошибка чтения каталога копии — {ex.Message}");
+            throw new BackupException($"Не удалось прочитать содержимое резервной копии: {ex.Message}", ex);
+        }
+        catch (Exception ex)
+        {
+            _logger?.Error($"Задание «{job.Name}»: непредвиденная ошибка чтения каталога копии — {ex.Message}");
+            throw new BackupException($"Непредвиденная ошибка при чтении содержимого копии: {ex.Message}", ex);
+        }
     }
 
     private RestoreResult RestoreCore(
@@ -78,35 +239,50 @@ public sealed class RestoreEngine
             if (options.Mode == RestoreMode.AlternateFolder && string.IsNullOrWhiteSpace(options.TargetFolder))
                 throw new BackupException("Укажите папку, в которую нужно восстановить копию.");
 
-            var catalog = _catalog.Load(root);
-            if (!catalog.Sets.Any(s => string.Equals(s.Id, setId, StringComparison.OrdinalIgnoreCase)))
-                throw new BackupException("Выбранная резервная копия не найдена в каталоге задания.");
+            var snapshot = LoadSnapshot(root, setId);
+            var chain = snapshot.Chain;
+            var sources = snapshot.Sources;
+            var state = snapshot.State;
+            var selectionCount = 0;
 
-            var chain = ChainHelper.GetChain(catalog, root, setId);
-            var sources = new Dictionary<string, ManifestSource>(StringComparer.OrdinalIgnoreCase);
-            var state = new Dictionary<string, (ManifestEntry Entry, string SetDir)>(StringComparer.OrdinalIgnoreCase);
-
-            foreach (var set in chain)
+            // Выборочное восстановление: оставляем только выбранные элементы; папка выбирает всё поддерево.
+            if (options.SelectedKeys != null)
             {
-                var manifest = _catalog.LoadManifest(root, set.Id);
-                var setDir = JobStorage.GetSetDir(root, set.Id);
-                foreach (var source in manifest.Sources)
+                var selectedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var rawKey in options.SelectedKeys)
                 {
-                    if (!PathUtil.IsSafeId(source.Id) || string.IsNullOrWhiteSpace(source.Root))
-                        throw new BackupDataException($"Повреждено описание источников в наборе {set.Id}.");
-                    sources[source.Id] = source;
+                    if (string.IsNullOrWhiteSpace(rawKey)) continue;
+                    var separator = rawKey.IndexOf('|');
+                    if (separator <= 0)
+                        throw new BackupException($"Некорректный идентификатор выбранного элемента: «{rawKey}».");
+                    var sourceId = rawKey[..separator];
+                    var prefix = rawKey[(separator + 1)..].Replace('/', '\\').Trim('\\');
+                    var matched = false;
+                    foreach (var pair in state)
+                    {
+                        var entry = pair.Value.Entry;
+                        if (!string.Equals(entry.SourceId, sourceId, StringComparison.OrdinalIgnoreCase)) continue;
+                        var matches = prefix.Length == 0
+                                      || string.Equals(entry.RelativePath, prefix, StringComparison.OrdinalIgnoreCase)
+                                      || entry.RelativePath.StartsWith(prefix + "\\", StringComparison.OrdinalIgnoreCase);
+                        if (!matches) continue;
+                        matched = true;
+                        selectedKeys.Add(pair.Key);
+                    }
+                    if (!matched)
+                        throw new BackupException($"Выбранный элемент отсутствует в резервной копии: «{rawKey}». Обновите содержимое копии и повторите выбор.");
                 }
 
-                foreach (var entry in manifest.Entries)
+                if (selectedKeys.Count == 0)
+                    throw new BackupException("Не выбрано ни одного файла или папки для восстановления.");
+
+                var filtered = new Dictionary<string, (ManifestEntry Entry, string SetDir)>(StringComparer.OrdinalIgnoreCase);
+                foreach (var key in selectedKeys)
                 {
-                    if (!PathUtil.IsSafeId(entry.SourceId) || !PathUtil.IsSafeRelativePath(entry.RelativePath))
-                        throw new BackupDataException($"Повреждена запись манифеста набора {set.Id}: «{entry.SourceId}/{entry.RelativePath}».");
-                    var key = ChainHelper.MakeKey(entry.SourceId, entry.RelativePath);
-                    if (entry.Change == ManifestChange.Delete)
-                        state.Remove(key);
-                    else
-                        state[key] = (entry, setDir);
+                    if (state.TryGetValue(key, out var value)) filtered[key] = value;
                 }
+                state = filtered;
+                selectionCount = selectedKeys.Count;
             }
 
             string? alternateRoot = null;
@@ -321,8 +497,9 @@ public sealed class RestoreEngine
             var finalFiles = Volatile.Read(ref processedFiles);
             var finalBytes = Interlocked.Read(ref processedBytes);
 
+            var scopeLabel = selectionCount > 0 ? $"выборочно, выбрано элементов: {selectionCount}" : "вся копия";
             _logger?.Info(
-                $"Задание «{job.Name}»: восстановление набора {setId} завершено (наборов в цепочке: {chain.Count}, " +
+                $"Задание «{job.Name}»: восстановление набора {setId} завершено ({scopeLabel}; наборов в цепочке: {chain.Count}, " +
                 $"файлов: {finalFiles}, папок: {directoriesRestored}, объём: {FileSystemUtil.FormatBytes(finalBytes)}, " +
                 $"потоков восстановления: {restoreWorkers}, цель: {targetSummary}); длительность {sw.Elapsed.TotalSeconds:0.0} с.");
 
@@ -333,7 +510,8 @@ public sealed class RestoreEngine
                 BytesRestored = finalBytes,
                 ChainLength = chain.Count,
                 TargetSummary = targetSummary,
-                Duration = sw.Elapsed
+                Duration = sw.Elapsed,
+                SelectedItems = selectionCount
             };
         }
         catch (OperationCanceledException)
